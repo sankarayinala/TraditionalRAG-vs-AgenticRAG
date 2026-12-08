@@ -18,6 +18,44 @@ from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+import tiktoken
+
+# ---------------------------------------------------------------------------
+# Token counting helper
+# ---------------------------------------------------------------------------
+def count_tokens(text: str, model: str = "cl100k_base") -> int:
+    """Approximate token count using tiktoken."""
+    try:
+        enc = tiktoken.get_encoding(model)
+        return len(enc.encode(text))
+    except Exception:
+        return len(text) // 4
+
+class TokenTracker:
+    def __init__(self):
+        self.calls = []
+        self.total_prompt = 0
+        self.total_completion = 0
+
+    def record(self, label: str, prompt_text: str, completion_text: str):
+        p = count_tokens(prompt_text)
+        c = count_tokens(completion_text)
+        self.calls.append({"label": label, "prompt": p, "completion": c, "total": p + c})
+        self.total_prompt += p
+        self.total_completion += c
+        print(f"  [TOKENS] {label}: {p:,} in + {c:,} out = {p+c:,}")
+
+    def summary(self):
+        total = self.total_prompt + self.total_completion
+        print(f"\n{'='*60}")
+        print("[TOKEN USAGE SUMMARY]")
+        print(f"{'='*60}")
+        for call in self.calls:
+            print(f"  {call['label']:<28} {call['prompt']:>6,} in  {call['completion']:>6,} out  {call['total']:>6,} total")
+        print(f"{'─'*60}")
+        print(f"  {'TOTAL':<28} {self.total_prompt:>6,} in  {self.total_completion:>6,} out  {total:>6,} total")
+        print(f"{'='*60}")
+        return total
 
 # ---------------------------------------------------------------------------
 # Shared index building
@@ -96,16 +134,14 @@ def agentic_rag(query: str, vectorstore, llm, max_hops: int = 3) -> str:
     all_context = []
     hops = 0
     current_query = query
+    tracker = TokenTracker()
 
-    plan_prompt = ChatPromptTemplate.from_template("""
-Break the user's question into 1-3 simpler sub-questions that can be answered by searching a travel knowledge base.
+    plan_prompt_template = """Break the user's question into 1-3 simpler sub-questions that can be answered by searching a travel knowledge base.
 Return only the sub-questions, one per line. If the question is already simple, return it as-is.
 
-Question: {question}
-""")
+Question: {question}"""
 
-    reflect_prompt = ChatPromptTemplate.from_template("""
-You are reviewing retrieved context for a travel question.
+    reflect_prompt_template = """You are reviewing retrieved context for a travel question.
 Original question: {question}
 
 Retrieved context so far:
@@ -113,11 +149,9 @@ Retrieved context so far:
 
 Is this context sufficient to give a good answer? 
 Reply with exactly one of: SUFFICIENT or NEED_MORE
-If NEED_MORE, also list what is missing on the next line.
-""")
+If NEED_MORE, also list what is missing on the next line."""
 
-    answer_prompt = ChatPromptTemplate.from_template("""
-You are a helpful travel assistant. Answer the question using ONLY the context below.
+    answer_prompt_template = """You are a helpful travel assistant. Answer the question using ONLY the context below.
 Cite sources in brackets. If something is missing, say so.
 
 Context:
@@ -125,7 +159,11 @@ Context:
 
 Question: {question}
 
-Answer:""")
+Answer:"""
+
+    plan_prompt = ChatPromptTemplate.from_template(plan_prompt_template)
+    reflect_prompt = ChatPromptTemplate.from_template(reflect_prompt_template)
+    answer_prompt = ChatPromptTemplate.from_template(answer_prompt_template)
 
     plan_chain = plan_prompt | llm | StrOutputParser()
     reflect_chain = reflect_prompt | llm | StrOutputParser()
@@ -145,7 +183,11 @@ Answer:""")
         # Reason / Plan
         if hops == 1:
             print("[Reason] Decomposing question...")
-            sub_qs = plan_chain.invoke({"question": current_query}).strip().split("\n")
+            plan_full = plan_prompt_template.format(question=current_query)
+            sub_qs_raw = plan_chain.invoke({"question": current_query}).strip()
+            tracker.record(f"Hop {hops} - Plan", plan_full, sub_qs_raw)
+
+            sub_qs = sub_qs_raw.split("\n")
             sub_qs = [q.strip("- ").strip() for q in sub_qs if q.strip()]
             print(f"[Plan] Sub-questions:\n" + "\n".join(f"  • {sq}" for sq in sub_qs))
         else:
@@ -176,10 +218,12 @@ Answer:""")
         ) or "No context retrieved yet."
 
         print("\n[Reflect] Checking sufficiency...")
+        reflect_full = reflect_prompt_template.format(question=query, context=context_text)
         reflection = reflect_chain.invoke({
             "question": query,
             "context": context_text
         }).strip()
+        tracker.record(f"Hop {hops} - Reflect", reflect_full, reflection)
 
         print(f"[Reflect Result]\n{reflection}")
 
@@ -208,10 +252,16 @@ Answer:""")
     ) or "No relevant context found."
 
     print("\n[Synthesize] Generating final answer from all collected context...")
+    answer_full = answer_prompt_template.format(context=final_context, question=query)
     answer = answer_chain.invoke({
         "context": final_context,
         "question": query
     })
+    tracker.record("Final Answer", answer_full, answer)
+
+    # Token summary
+    tracker.summary()
+
     return answer
 
 # ---------------------------------------------------------------------------

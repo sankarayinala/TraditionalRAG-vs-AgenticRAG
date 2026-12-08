@@ -18,6 +18,29 @@ from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+import tiktoken
+
+# ---------------------------------------------------------------------------
+# Token counting helper
+# ---------------------------------------------------------------------------
+def count_tokens(text: str, model: str = "cl100k_base") -> int:
+    """Approximate token count using tiktoken (good enough for local comparison)."""
+    try:
+        enc = tiktoken.get_encoding(model)
+        return len(enc.encode(text))
+    except Exception:
+        # Fallback rough estimate
+        return len(text) // 4
+
+def print_token_usage(prompt_text: str, completion_text: str, label: str = "LLM Call"):
+    prompt_tokens = count_tokens(prompt_text)
+    completion_tokens = count_tokens(completion_text)
+    total = prompt_tokens + completion_tokens
+    print(f"\n[TOKENS] {label}")
+    print(f"  Prompt:     {prompt_tokens:,} tokens")
+    print(f"  Completion: {completion_tokens:,} tokens")
+    print(f"  Total:      {total:,} tokens")
+    return total
 
 # ---------------------------------------------------------------------------
 # 1. Load and chunk documents
@@ -106,11 +129,8 @@ def run_traditional_rag(query: str, vectorstore, llm, k: int = 4):
         f"[{source}] {text}" for source, text, _ in retrieved_chunks
     )
 
-    # --- TRACE: Generation ---
-    print(f"\n[TRACE] Generating answer from {len(retrieved_chunks)} chunks...\n")
-
-    prompt = ChatPromptTemplate.from_template("""
-You are a helpful travel assistant. Answer the question using ONLY the context below.
+    # Build the exact prompt that will be sent
+    prompt_template = """You are a helpful travel assistant. Answer the question using ONLY the context below.
 If the context does not contain enough information, say so clearly.
 
 Context:
@@ -118,10 +138,18 @@ Context:
 
 Question: {question}
 
-Answer:""")
+Answer:"""
+    full_prompt = prompt_template.format(context=context, question=query)
 
+    # --- TRACE: Generation ---
+    print(f"\n[TRACE] Generating answer from {len(retrieved_chunks)} chunks...\n")
+
+    prompt = ChatPromptTemplate.from_template(prompt_template)
     chain = prompt | llm | StrOutputParser()
     answer = chain.invoke({"context": context, "question": query})
+
+    # Token usage
+    print_token_usage(full_prompt, answer, label="Traditional RAG Generation")
 
     return answer
 
