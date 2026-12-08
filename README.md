@@ -3,6 +3,12 @@
 
 This folder contains two fully working local solutions that demonstrate the difference between classic RAG and Agentic RAG, based on the architecture concepts from "Agentic RAG, Explained and Built".
 
+**Both scripts now include detailed tracing** so you can see:
+- Which chunks were retrieved
+- Sources and relevance scores
+- Hop-by-hop reasoning (in the agentic version)
+- Reflection decisions and stopping conditions
+
 ### Prerequisites
 - Linux VM (Ubuntu/Debian recommended)
 - Python 3.10+
@@ -21,22 +27,22 @@ cd rag_solutions
 pip install -r requirements.txt
 ```
 
-### 3. Run Traditional RAG (one-shot)
+### 3. Run Traditional RAG (one-shot with tracing)
 ```bash
 python traditional_rag.py
 ```
 - Builds a FAISS index on first run
 - Does exactly one retrieval + one generation
-- Fast and predictable
+- **Traces** the top-k chunks (source, distance score, text preview) before answering
 
-### 4. Run Agentic RAG (ReAct loop)
+### 4. Run Agentic RAG (ReAct loop with tracing)
 ```bash
 python agentic_rag.py
 ```
 - Uses the same documents
 - Runs a Reason → Act → Observe → Reflect loop
 - Includes: query decomposition, duplicate prevention (`seen_ids`), max hop stopping condition, and a sufficiency check
-- Slower but handles multi-part questions better
+- **Traces** each hop, retrieved chunks with scores, reflection results, and a final summary of all context used
 
 ### Recommended Test Queries
 
@@ -49,14 +55,14 @@ python agentic_rag.py
 4. "What should I pack for early April in Kyoto and are there good vegetarian options near the Philosopher's Path?"
 5. "Compare the best time to visit for cherry blossoms versus the cheapest time, and tell me about visa rules for US tourists."
 
-### Key Differences to Observe
-- Traditional RAG always does one search. It often misses secondary facts.
-- Agentic RAG decomposes the question, searches again if needed, and stops with a hard hop limit.
-- Watch the console output in the agentic version to see the loop, reflection, and stopping conditions.
+### Key Differences to Observe (with Tracing)
+- Traditional RAG always does one search. The trace shows exactly which chunks it used.
+- Agentic RAG decomposes the question, searches again if needed, and stops with a hard hop limit. The trace shows the full reasoning loop and every chunk considered.
+- Compare the retrieved chunks between the two for the same complex query to see where the agentic version gathers more relevant context.
 
 ### Files
-- `traditional_rag.py` — Classic pipeline
-- `agentic_rag.py` — ReAct-style agentic version
+- `traditional_rag.py` — Classic pipeline with chunk tracing
+- `agentic_rag.py` — ReAct-style agentic version with hop-by-hop tracing
 - `requirements.txt`
 - Sample documents are embedded in the scripts (written to `data/` on first run)
 

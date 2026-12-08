@@ -1,8 +1,8 @@
 """
-Traditional RAG (Classic Pipeline)
-==================================
+Traditional RAG (Classic Pipeline) with Tracing
+===============================================
 One retrieval → one generation. No loops, no decisions.
-Based on the "Traditional RAG" foundation described in the article.
+Shows exactly which chunks were retrieved and their sources before answering.
 
 Setup:
 1. Install Ollama and pull a model: ollama pull llama3.1:8b
@@ -17,7 +17,6 @@ from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_core.runnables import RunnablePassthrough
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # ---------------------------------------------------------------------------
@@ -25,7 +24,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 # ---------------------------------------------------------------------------
 def load_documents(data_dir: str = "data") -> list:
     Path(data_dir).mkdir(exist_ok=True)
-    # Write sample documents if they don't exist
     samples = {
         "japan_overview.txt": """Japan is a popular travel destination known for its mix of modern cities and traditional culture. 
 The best time to visit for cherry blossoms (sakura) is typically late March to early April, depending on the region. 
@@ -80,13 +78,40 @@ def build_index(docs, embeddings, index_path="faiss_index"):
     return vectorstore
 
 # ---------------------------------------------------------------------------
-# 3. Traditional RAG chain
+# 3. Traditional RAG with explicit tracing
 # ---------------------------------------------------------------------------
-def create_traditional_rag(vectorstore, llm):
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
+def run_traditional_rag(query: str, vectorstore, llm, k: int = 4):
+    print(f"\n{'='*60}")
+    print(f"QUERY: {query}")
+    print(f"{'='*60}")
+
+    # --- TRACE: Retrieval ---
+    print(f"\n[TRACE] Retrieving top-{k} chunks...")
+    docs_with_scores = vectorstore.similarity_search_with_score(query, k=k)
+
+    retrieved_chunks = []
+    for i, (doc, score) in enumerate(docs_with_scores, 1):
+        source = doc.metadata.get("source", "unknown")
+        text = doc.page_content.strip()
+        retrieved_chunks.append((source, text, score))
+        print(f"\n  Chunk {i} | Source: {source} | Distance: {score:.4f}")
+        print(f"  Text: {text[:300]}{'...' if len(text) > 300 else ''}")
+
+    if not retrieved_chunks:
+        print("[TRACE] No chunks retrieved.")
+        return "No relevant information found."
+
+    # Format context
+    context = "\n\n".join(
+        f"[{source}] {text}" for source, text, _ in retrieved_chunks
+    )
+
+    # --- TRACE: Generation ---
+    print(f"\n[TRACE] Generating answer from {len(retrieved_chunks)} chunks...\n")
 
     prompt = ChatPromptTemplate.from_template("""
-You are a helpful travel assistant. 
+You are a helpful travel assistant. Answer the question using ONLY the context below.
+If the context does not contain enough information, say so clearly.
 
 Context:
 {context}
@@ -95,33 +120,24 @@ Question: {question}
 
 Answer:""")
 
-    def format_docs(docs):
-        return "\n\n".join(f"[{d.metadata.get('source', 'unknown')}] {d.page_content}" for d in docs)
+    chain = prompt | llm | StrOutputParser()
+    answer = chain.invoke({"context": context, "question": query})
 
-    chain = (
-        {"context": retriever | format_docs, "question": RunnablePassthrough()}
-        | prompt
-        | llm
-        | StrOutputParser()
-    )
-    return chain
+    return answer
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    print("=== Traditional RAG Demo ===\n")
+    print("=== Traditional RAG Demo (with Tracing) ===\n")
 
-    # Local embeddings (no API needed)
     embeddings = HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2",
         model_kwargs={"device": "cpu"}
     )
 
-    # Local LLM via Ollama
     llm = ChatOllama(model="llama3.1:8b", temperature=0.1)
 
-    # Build or load index
     index_path = "faiss_index"
     if not Path(index_path).exists():
         docs = load_documents()
@@ -129,16 +145,17 @@ if __name__ == "__main__":
     else:
         vectorstore = FAISS.load_local(index_path, embeddings, allow_dangerous_deserialization=True)
 
-    rag_chain = create_traditional_rag(vectorstore, llm)
+    print("Ask questions (type 'quit' to exit).")
+    print("Tracing will show retrieved chunks before the answer.\n")
 
-    # Interactive loop
-    print("Ask questions (type 'quit' to exit). Traditional RAG does one retrieval only.\n")
     while True:
         query = input("Question: ").strip()
         if query.lower() in ("quit", "exit", "q"):
             break
         if not query:
             continue
-        print("\nAnswer:")
-        print(rag_chain.invoke(query))
+
+        answer = run_traditional_rag(query, vectorstore, llm, k=4)
+        print("\n=== ANSWER ===")
+        print(answer)
         print("-" * 60)

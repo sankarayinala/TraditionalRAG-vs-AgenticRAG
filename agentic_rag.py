@@ -1,11 +1,8 @@
 """
-Agentic RAG (ReAct-style loop)
-==============================
+Agentic RAG (ReAct-style loop) with Tracing
+===========================================
 Reason → Act → Observe → Reflect, with stopping conditions and duplicate prevention.
-Based on the ReAct + Reflection pattern and the travel assistant example in the article.
-
-This version uses LangChain tools + a simple controlled loop (clearer for learning
-than full LangGraph for a first implementation).
+Shows full chunk details, hop-by-hop reasoning, and all context used for the final answer.
 
 Setup:
 1. Same as traditional_rag.py (Ollama + requirements)
@@ -20,11 +17,10 @@ from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_core.tools import tool
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # ---------------------------------------------------------------------------
-# Shared index building (same as traditional)
+# Shared index building
 # ---------------------------------------------------------------------------
 def load_and_build_index(embeddings, index_path="faiss_index_agent"):
     Path("data").mkdir(exist_ok=True)
@@ -69,7 +65,7 @@ No special permits are needed for short tourist stays focused on sightseeing."""
     return vectorstore
 
 # ---------------------------------------------------------------------------
-# Tools the agent can call
+# Retrieval tool with tracing support
 # ---------------------------------------------------------------------------
 class RetrievalTool:
     def __init__(self, vectorstore):
@@ -77,22 +73,23 @@ class RetrievalTool:
         self.seen_ids = set()
 
     def search(self, query: str, k: int = 6) -> List[Dict]:
-        """Hybrid-style retrieval (vector search). Tracks seen chunk IDs to prevent duplicates."""
-        docs = self.vectorstore.similarity_search(query, k=k)
+        """Vector search with duplicate prevention and score tracking."""
+        docs_with_scores = self.vectorstore.similarity_search_with_score(query, k=k)
         results = []
-        for doc in docs:
+        for doc, score in docs_with_scores:
             chunk_id = f"{doc.metadata.get('source', 'unk')}_{hash(doc.page_content) % 10000}"
             if chunk_id not in self.seen_ids:
                 self.seen_ids.add(chunk_id)
                 results.append({
                     "text": doc.page_content,
                     "source": doc.metadata.get("source", "unknown"),
-                    "id": chunk_id
+                    "id": chunk_id,
+                    "score": float(score)
                 })
         return results
 
 # ---------------------------------------------------------------------------
-# Agentic loop: Reason → Act → Observe → Reflect
+# Agentic loop with detailed tracing
 # ---------------------------------------------------------------------------
 def agentic_rag(query: str, vectorstore, llm, max_hops: int = 3) -> str:
     retriever = RetrievalTool(vectorstore)
@@ -100,7 +97,6 @@ def agentic_rag(query: str, vectorstore, llm, max_hops: int = 3) -> str:
     hops = 0
     current_query = query
 
-    # Prompt for planning / decomposition
     plan_prompt = ChatPromptTemplate.from_template("""
 Break the user's question into 1-3 simpler sub-questions that can be answered by searching a travel knowledge base.
 Return only the sub-questions, one per line. If the question is already simple, return it as-is.
@@ -108,7 +104,6 @@ Return only the sub-questions, one per line. If the question is already simple, 
 Question: {question}
 """)
 
-    # Prompt for sufficiency check (reflection)
     reflect_prompt = ChatPromptTemplate.from_template("""
 You are reviewing retrieved context for a travel question.
 Original question: {question}
@@ -121,7 +116,6 @@ Reply with exactly one of: SUFFICIENT or NEED_MORE
 If NEED_MORE, also list what is missing on the next line.
 """)
 
-    # Final answer prompt
     answer_prompt = ChatPromptTemplate.from_template("""
 You are a helpful travel assistant. Answer the question using ONLY the context below.
 Cite sources in brackets. If something is missing, say so.
@@ -137,62 +131,83 @@ Answer:""")
     reflect_chain = reflect_prompt | llm | StrOutputParser()
     answer_chain = answer_prompt | llm | StrOutputParser()
 
-    print(f"\n[Agent] Starting on query: {query}")
+    print(f"\n{'='*60}")
+    print(f"QUERY: {query}")
+    print(f"{'='*60}")
+    print(f"\n[Agent] Starting ReAct loop (max {max_hops} hops)")
 
     while hops < max_hops:
         hops += 1
-        print(f"\n--- Hop {hops}/{max_hops} ---")
+        print(f"\n{'─'*50}")
+        print(f"HOP {hops}/{max_hops}")
+        print(f"{'─'*50}")
 
-        # Reason / Plan: decompose if first hop or previous was insufficient
+        # Reason / Plan
         if hops == 1:
+            print("[Reason] Decomposing question...")
             sub_qs = plan_chain.invoke({"question": current_query}).strip().split("\n")
             sub_qs = [q.strip("- ").strip() for q in sub_qs if q.strip()]
-            print(f"[Plan] Sub-questions: {sub_qs}")
+            print(f"[Plan] Sub-questions:\n" + "\n".join(f"  • {sq}" for sq in sub_qs))
         else:
             sub_qs = [current_query]
+            print(f"[Reason] Focusing on: {current_query}")
 
-        # Act: retrieve for each sub-question
+        # Act: retrieve
         hop_context = []
         for sq in sub_qs:
-            print(f"[Act] Searching: {sq}")
+            print(f"\n[Act] Searching for: \"{sq}\"")
             hits = retriever.search(sq, k=5)
             hop_context.extend(hits)
-            print(f"   → got {len(hits)} new chunks")
+
+            if hits:
+                for i, h in enumerate(hits, 1):
+                    print(f"  Chunk {i} | Source: {h['source']} | Score: {h['score']:.4f} | ID: {h['id']}")
+                    preview = h['text'].strip().replace('\n', ' ')[:180]
+                    print(f"    → {preview}{'...' if len(h['text']) > 180 else ''}")
+            else:
+                print("  → No new chunks (all already seen or none found)")
 
         all_context.extend(hop_context)
+        print(f"\n[Observe] Added {len(hop_context)} new chunks this hop. Total unique so far: {len(all_context)}")
 
-        # Observe + Reflect
+        # Reflect
         context_text = "\n\n".join(
-            f"[{c['source']}] {c['text']}" for c in all_context[-12:]  # keep recent
+            f"[{c['source']}] {c['text']}" for c in all_context[-12:]
         ) or "No context retrieved yet."
 
+        print("\n[Reflect] Checking sufficiency...")
         reflection = reflect_chain.invoke({
             "question": query,
             "context": context_text
         }).strip()
 
-        print(f"[Reflect] {reflection[:200]}...")
+        print(f"[Reflect Result]\n{reflection}")
 
         if reflection.upper().startswith("SUFFICIENT"):
-            print("[Stop] Sufficient context found.")
+            print("\n[Stop] Sufficient context found. Ending loop.")
             break
 
-        # Prepare next hop if needed
         if hops < max_hops:
-            # Extract missing info as next query if provided
             lines = reflection.split("\n")
             if len(lines) > 1:
                 current_query = lines[1].strip()
             else:
-                current_query = query  # fallback
+                current_query = query
             print(f"[Replan] Next focus: {current_query}")
+
+    # Summary of all context used
+    print(f"\n{'='*60}")
+    print(f"[TRACE SUMMARY] Total unique chunks used: {len(all_context)}")
+    print(f"{'='*60}")
+    for i, c in enumerate(all_context, 1):
+        print(f"{i}. [{c['source']}] (score: {c['score']:.4f})")
 
     # Final synthesis
     final_context = "\n\n".join(
         f"[{c['source']}] {c['text']}" for c in all_context
     ) or "No relevant context found."
 
-    print("\n[Synthesize] Generating final answer...")
+    print("\n[Synthesize] Generating final answer from all collected context...")
     answer = answer_chain.invoke({
         "context": final_context,
         "question": query
@@ -203,7 +218,7 @@ Answer:""")
 # Main
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    print("=== Agentic RAG Demo (ReAct + Reflection) ===\n")
+    print("=== Agentic RAG Demo (ReAct + Reflection + Tracing) ===\n")
 
     embeddings = HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2",
@@ -218,7 +233,7 @@ if __name__ == "__main__":
         vectorstore = FAISS.load_local(index_path, embeddings, allow_dangerous_deserialization=True)
 
     print("Ask questions (type 'quit' to exit).")
-    print("Try complex ones that need decomposition or multi-hop.\n")
+    print("Tracing shows hops, retrieved chunks, reflection decisions, and context used.\n")
 
     while True:
         query = input("Question: ").strip()
